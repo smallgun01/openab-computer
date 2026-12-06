@@ -1,0 +1,104 @@
+name: Switchboard Linux recheck
+on:
+  push:
+    branches: [ci/switchboard-recheck]
+    paths: [.github/workflows/switchboard-recheck.yml]
+permissions:
+  contents: read
+jobs:
+  recheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+      BASE: a80e78ca2edb772a86bebbd047d223131468daef
+      CANDIDATE: e5df22d293a3d6d2c1ea05dd10323a7c6a632921
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compile both commits and compare test failures
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          out="$RUNNER_TEMP/switchboard-results"
+          mkdir -p "$out"
+          {
+            uname -sm
+            rustc --version
+            cargo --version
+            printf 'base=%s\nhead=%s\n' "$BASE" "$CANDIDATE"
+          } | tee "$out/toolchain.txt"
+          git worktree add --detach "$RUNNER_TEMP/switchboard-base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/switchboard-head" "$CANDIDATE"
+
+          verify_results() {
+            python3 - "$1" "$2" <<'PY'
+          import pathlib, re, sys
+          path, mode = sys.argv[1:]
+          log = pathlib.Path(path).read_text(errors="replace")
+          results = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed;", log, re.M)
+          assert results and sum(int(p) + int(f) for p, f in results) > 0, f"No tests ran: {path}"
+          if mode == "pass":
+              assert sum(int(p) for p, _ in results) > 0 and not any(int(f) for _, f in results), path
+          else:
+              names = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED$", log, re.M)))
+              assert len(names) == sum(int(f) for _, f in results), f"Incomplete failure list: {path}"
+              pathlib.Path(path).with_suffix(".failed").write_text("".join(n + "\n" for n in names))
+          PY
+          }
+          status=0
+          for side in base head; do
+            cd "$RUNNER_TEMP/switchboard-$side/poc/reverse-attach-linux"
+            log="$out/$side.log"
+            rc=0
+            cargo test --locked --bin oab-computer -- --test-threads=1 >"$log" 2>&1 || rc=$?
+            printf '%s unit suite: cargo exit %s\n' "$side" "$rc"
+            grep '^test result:' "$log" || tail -n 60 "$log"
+            if ! verify_results "$log" compare; then status=1; fi
+            if [ "$rc" -ne 0 ] && [ ! -s "$out/$side.failed" ]; then status=1; fi
+          done
+          if [ -f "$out/base.failed" ] && [ -f "$out/head.failed" ]; then
+            if diff -u "$out/base.failed" "$out/head.failed" > "$out/failure-diff.txt"; then
+              echo "Base and head failed-test names are identical."
+            else
+              cat "$out/failure-diff.txt"
+              status=1
+            fi
+          else
+            status=1
+          fi
+
+          run_required() {
+            local name=$1
+            shift
+            local log="$out/head-$name.log"
+            if ! cargo test --locked "$@" >"$log" 2>&1; then status=1; fi
+            echo "Head check: $name"
+            grep '^test result:' "$log" || tail -n 60 "$log"
+            if ! verify_results "$log" pass; then status=1; fi
+          }
+          cd "$RUNNER_TEMP/switchboard-head/poc/reverse-attach-linux"
+          run_required switchboard-integration --test switchboard
+          run_required switchboard-unit --bin oab-computer switchboard::tests
+          run_required terminal-cleanup --bin oab-computer terminal_cleanup
+          run_required attach-liveness --bin oab-computer attach::client::liveness_tests
+          # Run each additional Cargo integration target, if any.
+          shopt -s nullglob
+          for file in tests/*.rs tests/*/main.rs; do
+            target=${file#tests/}
+            target=${target%/main.rs}
+            target=${target%.rs}
+            [ "$target" = switchboard ] || run_required "integration-$target" --test "$target"
+          done
+          exit "$status"
+      - name: Preserve reviewer evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: switchboard-linux-recheck
+          path: ${{ runner.temp }}/switchboard-results/
+          retention-days: 7
